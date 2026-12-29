@@ -33,3 +33,98 @@ jobs:
 
       - name: Run tests
         run: python -m unittest discover -s tests -v
+
+  build-scan-publish:
+    name: Build, scan, and publish image
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out application code
+        uses: actions/checkout@v5
+
+      - name: Build local image
+        run: docker build --tag "releaseguard-app:${GITHUB_SHA}" .
+
+      - name: Report High and Critical findings
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "releaseguard-app:${{ github.sha }}"
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+          format: table
+          version: "0.77.0"
+
+      - name: Block images with Critical findings
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "releaseguard-app:${{ github.sha }}"
+          severity: CRITICAL
+          exit-code: "1"
+          format: table
+          version: "0.77.0"
+
+      - name: Require GitOps repository write token
+        if: github.ref == 'refs/heads/main' && vars.RELEASEGUARD_PUBLISH == 'true'
+        env:
+          GITOPS_REPO_TOKEN: ${{ secrets.GITOPS_REPO_TOKEN }}
+        run: |
+          if [ -z "$GITOPS_REPO_TOKEN" ]; then
+            echo "::error::Add GITOPS_REPO_TOKEN to the app repository secrets before publishing."
+            exit 1
+          fi
+
+      - name: Publish image to GitHub Container Registry
+        if: github.ref == 'refs/heads/main' && vars.RELEASEGUARD_PUBLISH == 'true'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag "releaseguard-app:${GITHUB_SHA}" "ghcr.io/vinodchauhan00/releaseguard-app:${GITHUB_SHA}"
+          docker push "ghcr.io/vinodchauhan00/releaseguard-app:${GITHUB_SHA}"
+
+      - name: Check out GitOps repository
+        if: github.ref == 'refs/heads/main' && vars.RELEASEGUARD_PUBLISH == 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: vinodchauhan00/releaseguard-gitops
+          token: ${{ secrets.GITOPS_REPO_TOKEN }}
+          path: gitops
+
+      - name: Update GitOps image tag
+        if: github.ref == 'refs/heads/main' && vars.RELEASEGUARD_PUBLISH == 'true'
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          values_file = Path("gitops/helm/releaseguard/values.yaml")
+          values = values_file.read_text(encoding="utf-8")
+          updated, replacements = re.subn(
+              r"(?m)^(  tag: ).+$",
+              lambda match: f'{match.group(1)}"{os.environ["IMAGE_TAG"]}"',
+              values,
+              count=1,
+          )
+          if replacements != 1:
+              raise SystemExit("Expected one image tag in Helm values.yaml.")
+          values_file.write_text(updated, encoding="utf-8")
+          PY
+
+      - name: Commit GitOps image update
+        if: github.ref == 'refs/heads/main' && vars.RELEASEGUARD_PUBLISH == 'true'
+        working-directory: gitops
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add helm/releaseguard/values.yaml
+          git commit -m "Update ReleaseGuard image to ${IMAGE_TAG}"
+          git push origin HEAD:main
